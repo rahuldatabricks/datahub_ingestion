@@ -228,8 +228,8 @@ __marimo__/
 # ==========================================
 
 # Environment-specific secrets
-.env.*
-!.env.example
+#.env.*
+#!.env.example
 
 # Databricks authentication and local state
 .databrickscfg
@@ -280,3 +280,4 @@ Thumbs.db
 # CI/CD generated execution files
 change_summary.json
 security_summary.json
+gitleaks_history_report.json

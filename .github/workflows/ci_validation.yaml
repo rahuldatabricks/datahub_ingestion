@@ -121,7 +121,7 @@ jobs:
             --output change_summary.json
 
       # ======================================================
-      # SECURITY VALIDATION
+      # SECURITY VALIDATION - RESTRICTED FILES
       # ======================================================
 
       # Validate all Git-tracked files against restricted file rules
@@ -138,6 +138,67 @@ jobs:
       # Non-zero exit codes fail the workflow and block PR merge
 
       # ======================================================
+      # SECURITY VALIDATION - SECRET CONTENT SCANNING
+      # ======================================================
+
+      # Install Gitleaks on the temporary GitHub Ubuntu runner
+      # Use a fixed version for consistent execution
+      - name: Install Gitleaks
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+        run: |
+          echo "Installing Gitleaks"
+
+          curl --fail --silent --show-error --location \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" \
+            -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+
+          chmod +x "$RUNNER_TEMP/gitleaks-bin/gitleaks"
+
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+      # Verify Gitleaks installation
+      - name: Verify Gitleaks installation
+        run: |
+          gitleaks version
+
+      # Scan current repository files for hardcoded secrets
+      # Use default rules and custom rules from .gitleaks.toml
+      # Redact detected secret values from execution output
+      # Exit code 1 will fail CI if secrets are detected
+      - name: Scan current files for secrets
+        run: |
+          echo "Scanning current repository files"
+
+          gitleaks dir . \
+            --config .gitleaks.toml \
+            --redact=100 \
+            --exit-code 1 \
+            --report-format json \
+            --report-path "$RUNNER_TEMP/gitleaks_directory_report.json"
+
+      # Scan Git history for secrets
+      # Detect secrets committed and subsequently deleted
+      # Scan all Git references available in the runner
+      - name: Scan Git history for secrets
+        if: ${{ !cancelled() && steps.git_revisions.outcome == 'success' }}
+        run: |
+          echo "Scanning Git commit history"
+
+          gitleaks git . \
+            --config .gitleaks.toml \
+            --log-opts="--all" \
+            --redact=100 \
+            --exit-code 1 \
+            --report-format json \
+            --report-path "$RUNNER_TEMP/gitleaks_history_report.json"
+
+      # ======================================================
       # FINAL VALIDATION SUMMARY
       # ======================================================
 
@@ -148,6 +209,8 @@ jobs:
           echo "CI workflow completed successfully"
           echo "Change detection: PASSED"
           echo "Restricted file validation: PASSED"
+          echo "Current file secret scanning: PASSED"
+          echo "Git history secret scanning: PASSED"
           echo "========================================"
 
       # Temporary step to test branch protection
