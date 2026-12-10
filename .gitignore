@@ -276,3 +276,6 @@ logs/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# CI/CD generated execution files
+change_summary.json

@@ -19,11 +19,13 @@ jobs:
     name: DataHub CI Validation
     runs-on: ubuntu-latest
     timeout-minutes: 15
+
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4            #prebuilt GitHub Action
         with:
-          fetch-depth: 0
+          fetch-depth: 0                    #Download complete Git history for change detection
+          persist-credentials: false        #Do not retain GitHub credentials after checkout
 
       - name: Display execution details
         run: |
@@ -55,14 +57,74 @@ jobs:
           ls -la
           git ls-files
 
+      # Identify the base and head Git commits for change detection
+      - name: Resolve Git revisions
+        id: git_revisions                  #Unique step ID used to reference its output
+        env:
+          EVENT_NAME: ${{ github.event_name }}                  #GitHub trigger event
+          PUSH_BEFORE: ${{ github.event.before }}               #Commit before push
+          PUSH_AFTER: ${{ github.event.after }}                 #Commit after push
+          PR_BASE: ${{ github.event.pull_request.base.sha }}    #Target branch commit
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}    #Source branch commit
+
+        run: |
+
+          # Pull request: Compare feature branch against common ancestor
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+
+            BASE_SHA=$(git merge-base "$PR_BASE" "$PR_HEAD")
+            HEAD_SHA="$PR_HEAD"
+
+          # Push: Compare previous commit against latest commit
+          elif [ "$EVENT_NAME" = "push" ]; then
+
+            BASE_SHA="$PUSH_BEFORE"
+            HEAD_SHA="$PUSH_AFTER"
+
+            # Handle the first push of a new branch
+            # Use an empty Git tree when the previous SHA contains only zeros
+            if [[ "$BASE_SHA" =~ ^0+$ ]]; then
+              BASE_SHA=$(git hash-object -w -t tree /dev/null)
+            fi
+
+          # Stop execution if the event is unsupported
+          else
+
+            echo "Unsupported event: $EVENT_NAME"
+            exit 1
+
+          fi
+
+          # Display resolved Git commits
+          echo "Base commit: $BASE_SHA"
+          echo "Head commit: $HEAD_SHA"
+
+          # Pass resolved commit values to subsequent workflow steps
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      # Execute custom Python script to identify and classify changed files
+      - name: Detect changed files
+        env:
+          BASE_SHA: ${{ steps.git_revisions.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.git_revisions.outputs.head_sha }}
+
+        # Pass base commit, head commit and output filename to Python script
+        run: |
+          python cicd/detect_changes.py \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --output change_summary.json
+
+      # Display final summary after all validation steps are successful
       - name: Display validation summary
         run: |
           echo "========================================"
-          echo "Initial CI workflow completed successfully"
+          echo "CI workflow completed successfully"
           echo "========================================"
-          
+
       # Temporary step to test branch protection
-      - name: Intentional CI failure test
-        run: |
-          echo "Testing CI failure and merge restriction"
-          exit 1
+      #- name: Intentional CI failure test
+      #  run: |
+      #    echo "Testing CI failure and merge restriction"
+      #    exit 1
