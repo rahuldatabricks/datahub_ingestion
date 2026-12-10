@@ -1,0 +1,348 @@
+name: DataHub DEV Deployment
+
+# ==========================================================
+# WORKFLOW TRIGGER
+# ==========================================================
+
+on:
+
+  # Automatically execute when changes are merged into dv
+  push:
+    branches:
+      - dv
+
+# ==========================================================
+# WORKFLOW PERMISSIONS
+# ==========================================================
+
+permissions:
+  contents: read
+
+# Prevent simultaneous deployments to the DEV workspace
+concurrency:
+  group: datahub-dev-deployment
+  cancel-in-progress: false
+
+jobs:
+
+  # ========================================================
+  # JOB 1 - CI VALIDATION
+  # ========================================================
+
+  ci-validation:
+
+    name: Validate Source Code
+
+    # Reuse the existing CI validation workflow
+    uses: ./.github/workflows/ci_validation.yaml
+
+
+  # ========================================================
+  # JOB 2 - BUILD DEPLOYMENT ARTIFACT
+  # ========================================================
+
+  build-artifact:
+
+    name: Build Deployment Artifact
+
+    # Execute only after CI validation succeeds
+    needs: ci-validation
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    outputs:
+
+      artifact_name: ${{ steps.artifact_details.outputs.artifact_name }}
+
+      artifact_filename: ${{ steps.artifact_details.outputs.artifact_filename }}
+
+    steps:
+
+      # ----------------------------------------------------
+      # Checkout exact Git commit
+      # ----------------------------------------------------
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ----------------------------------------------------
+      # Setup Python
+      # ----------------------------------------------------
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+
+        with:
+          python-version: '3.11'
+
+      # ----------------------------------------------------
+      # Generate deployment artifact
+      # ----------------------------------------------------
+
+      - name: Build deployment artifact
+
+        run: |
+          echo "========================================"
+          echo "Building DataHub Deployment Artifact"
+          echo "========================================"
+
+          python cicd/build_artifact.py \
+            --source datahub_ingestion_framework \
+            --output dist
+
+      # ----------------------------------------------------
+      # Identify generated artifact
+      # ----------------------------------------------------
+
+      - name: Resolve artifact details
+        id: artifact_details
+
+        run: |
+
+          ARTIFACT_NAME="datahub_ingestion_${GITHUB_SHA}"
+
+          ARTIFACT_FILENAME="${ARTIFACT_NAME}.zip"
+
+          # Verify required files exist
+          test -f "dist/$ARTIFACT_FILENAME"
+
+          test -f "dist/$ARTIFACT_FILENAME.sha256"
+
+          echo "Artifact Name: $ARTIFACT_NAME"
+
+          echo "Artifact Filename: $ARTIFACT_FILENAME"
+
+          # Pass artifact details to deployment job
+          echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "artifact_filename=$ARTIFACT_FILENAME" >> "$GITHUB_OUTPUT"
+
+      # ----------------------------------------------------
+      # Verify artifact checksum
+      # ----------------------------------------------------
+
+      - name: Verify artifact checksum
+
+        run: |
+          cd dist
+
+          sha256sum -c \
+            "datahub_ingestion_${GITHUB_SHA}.zip.sha256"
+
+      # ----------------------------------------------------
+      # Store artifact in GitHub Actions
+      # ----------------------------------------------------
+
+      - name: Upload deployment artifact
+        uses: actions/upload-artifact@v4
+
+        with:
+
+          name: ${{ steps.artifact_details.outputs.artifact_name }}
+
+          path: |
+            dist/${{ steps.artifact_details.outputs.artifact_filename }}
+            dist/${{ steps.artifact_details.outputs.artifact_filename }}.sha256
+
+          if-no-files-found: error
+
+          retention-days: 30
+
+
+  # ========================================================
+  # JOB 3 - DEPLOY TO DATABRICKS DEV
+  # ========================================================
+
+  deploy-dev:
+
+    name: Deploy to Databricks DEV
+
+    # Execute only after successful artifact generation
+    needs: build-artifact
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 30
+
+    # Access DEV environment secrets and variables
+    environment:
+      name: DEV
+
+    steps:
+
+      # ----------------------------------------------------
+      # Checkout deployment scripts
+      # ----------------------------------------------------
+
+      - name: Checkout deployment scripts
+        uses: actions/checkout@v4
+
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # ----------------------------------------------------
+      # Setup Python
+      # ----------------------------------------------------
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+
+        with:
+          python-version: '3.11'
+
+      # ----------------------------------------------------
+      # Install deployment dependencies
+      # ----------------------------------------------------
+
+      - name: Install deployment dependencies
+
+        run: |
+          python -m pip install \
+            -r requirements-cd.txt
+
+      # ----------------------------------------------------
+      # Download previously generated artifact
+      # ----------------------------------------------------
+
+      - name: Download deployment artifact
+        uses: actions/download-artifact@v4
+
+        with:
+
+          name: ${{ needs.build-artifact.outputs.artifact_name }}
+
+          path: dist
+
+      # ----------------------------------------------------
+      # Verify downloaded artifact
+      # ----------------------------------------------------
+
+      - name: Verify downloaded artifact
+
+        env:
+          ARTIFACT_FILENAME: ${{ needs.build-artifact.outputs.artifact_filename }}
+
+        run: |
+          cd dist
+
+          sha256sum -c "$ARTIFACT_FILENAME.sha256"
+
+      # ----------------------------------------------------
+      # Validate DEV deployment configuration
+      # ----------------------------------------------------
+
+      - name: Validate DEV configuration
+
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_DEV_HOST }}
+
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_DEV_TOKEN }}
+
+          DATABRICKS_DEPLOY_PATH: ${{ vars.DATABRICKS_DEPLOY_PATH }}
+
+        run: |
+
+          # Validate configuration without printing credentials
+
+          if [ -z "$DATABRICKS_HOST" ]; then
+            echo "DEV workspace host is missing"
+            exit 1
+          fi
+
+          if [ -z "$DATABRICKS_TOKEN" ]; then
+            echo "DEV workspace token is missing"
+            exit 1
+          fi
+
+          if [ -z "$DATABRICKS_DEPLOY_PATH" ]; then
+            echo "DEV deployment path is missing"
+            exit 1
+          fi
+
+          echo "DEV configuration validation: PASSED"
+
+      # ----------------------------------------------------
+      # Execute deployment in PLAN mode
+      # ----------------------------------------------------
+
+      - name: Validate deployment plan
+
+        env:
+
+          ARTIFACT_FILENAME: ${{ needs.build-artifact.outputs.artifact_filename }}
+
+          DATABRICKS_DEPLOY_PATH: ${{ vars.DATABRICKS_DEPLOY_PATH }}
+
+        run: |
+
+          python cicd/deploy_workspace.py \
+            --artifact "dist/$ARTIFACT_FILENAME" \
+            --environment DEV \
+            --target-path "$DATABRICKS_DEPLOY_PATH" \
+            --mode PLAN \
+            --output deployment_plan.json
+
+      # ----------------------------------------------------
+      # Execute deployment in APPLY mode
+      # ----------------------------------------------------
+
+      - name: Deploy application to Databricks DEV
+        id: deploy_application
+
+        env:
+
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_DEV_HOST }}
+
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_DEV_TOKEN }}
+
+          DATABRICKS_DEPLOY_PATH: ${{ vars.DATABRICKS_DEPLOY_PATH }}
+
+          ARTIFACT_FILENAME: ${{ needs.build-artifact.outputs.artifact_filename }}
+
+        run: |
+
+          python cicd/deploy_workspace.py \
+            --artifact "dist/$ARTIFACT_FILENAME" \
+            --environment DEV \
+            --target-path "$DATABRICKS_DEPLOY_PATH" \
+            --mode APPLY \
+            --output deployment_summary.json
+
+      # ----------------------------------------------------
+      # Display deployment execution summary
+      # ----------------------------------------------------
+
+      - name: Display DEV deployment summary
+
+        if: ${{ !cancelled() }}
+
+        env:
+          DEPLOYMENT_STATUS: ${{ steps.deploy_application.outcome }}
+
+        run: |
+
+          echo "========================================"
+          echo "DataHub DEV Deployment Summary"
+          echo "========================================"
+
+          echo "Environment       : DEV"
+          echo "Git Commit ID     : $GITHUB_SHA"
+          echo "Git Branch        : $GITHUB_REF_NAME"
+          echo "Deployment Status : $DEPLOYMENT_STATUS"
+
+          echo "========================================"
+
+          if [ "$DEPLOYMENT_STATUS" != "success" ]; then
+            echo "DEV DEPLOYMENT FAILED OR SKIPPED"
+            exit 1
+          fi
+
+          echo "DEV DEPLOYMENT SUCCESSFUL"
