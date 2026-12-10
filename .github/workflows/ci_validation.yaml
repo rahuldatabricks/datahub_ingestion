@@ -57,6 +57,10 @@ jobs:
           ls -la
           git ls-files
 
+      # ======================================================
+      # CHANGE DETECTION
+      # ======================================================
+
       # Identify the base and head Git commits for change detection
       - name: Resolve Git revisions
         id: git_revisions                  #Unique step ID used to reference its output
@@ -116,11 +120,34 @@ jobs:
             --head "$HEAD_SHA" \
             --output change_summary.json
 
+      # ======================================================
+      # SECURITY VALIDATION
+      # ======================================================
+
+      # Validate all Git-tracked files against restricted file rules
+      # Execute regardless of whether application changes are detected
+      # Block credential files, private key files and restricted directories
+      - name: Validate repository security
+        run: |
+          python cicd/validate_security.py \
+            --output security_summary.json
+
+      # Exit code 0 = Security validation successful
+      # Exit code 1 = Restricted files detected
+      # Exit code 2 = Security validation execution error
+      # Non-zero exit codes fail the workflow and block PR merge
+
+      # ======================================================
+      # FINAL VALIDATION SUMMARY
+      # ======================================================
+
       # Display final summary after all validation steps are successful
       - name: Display validation summary
         run: |
           echo "========================================"
           echo "CI workflow completed successfully"
+          echo "Change detection: PASSED"
+          echo "Restricted file validation: PASSED"
           echo "========================================"
 
       # Temporary step to test branch protection

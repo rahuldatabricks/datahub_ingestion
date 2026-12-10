@@ -279,3 +279,4 @@ Thumbs.db
 
 # CI/CD generated execution files
 change_summary.json
+security_summary.json
