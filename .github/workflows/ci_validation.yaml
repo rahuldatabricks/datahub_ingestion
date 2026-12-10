@@ -1,33 +1,27 @@
-name: DataHub CI Validation
+name: DataHub CI Validation  # Workflow name displayed in GitHub Actions
 
 on:
-  push:
+  push:        #When a developer pushes code to a feature branch
     branches:
       - 'feature/**'
 
-  pull_request:
+  pull_request: #When a PR targeting dv is opened, reopened or updated with new commits
     branches:
       - dv
 
-  workflow_call:
+  workflow_call: #When another workflow calls this workflow
 
 permissions:
   contents: read
 
 jobs:
-
   ci-validation:
-
     name: DataHub CI Validation
-
     runs-on: ubuntu-latest
-
     timeout-minutes: 15
-
     steps:
-
       - name: Checkout source code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4            #prebuilt GitHub Action
         with:
           fetch-depth: 0
 
@@ -46,12 +40,12 @@ jobs:
           echo "Runner OS: $RUNNER_OS"
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v5      #prebuilt GitHub Action  #uses Execute a reusable GitHub Action
         with:
           python-version: '3.11'
 
       - name: Verify Python installation
-        run: |
+        run: |                             # run used for custom commands like shell python etc Ex: run: python cicd/detect_changes.py
           python --version
           pip --version
 
@@ -66,3 +60,9 @@ jobs:
           echo "========================================"
           echo "Initial CI workflow completed successfully"
           echo "========================================"
+          
+      # Temporary step to test branch protection
+      - name: Intentional CI failure test
+        run: |
+          echo "Testing CI failure and merge restriction"
+          exit 1
