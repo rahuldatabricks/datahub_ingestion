@@ -1,19 +1,8 @@
-"""
-DataHub CI/CD - Artifact Builder
-
-Responsibilities:
-1. Identify the Git commit ID.
-2. Collect Git-tracked application files.
-3. Generate deployment manifest.
-4. Create versioned ZIP artifact.
-5. Generate SHA256 checksum.
-
-This module does not connect to Databricks.
-"""
-
 import argparse
 import hashlib
 import json
+import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -22,23 +11,28 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 
-# ============================================================
-# DEFAULT CONFIGURATION
-# ============================================================
+# ==========================================================
+# CENTRALIZED CONFIGURATION
+# ==========================================================
 
-ARTIFACT_NAME = "datahub_ingestion"
+ARTIFACT_NAME = os.getenv(
+    "ARTIFACT_NAME", ""
+).strip()
 
-DEFAULT_SOURCE_DIRECTORY = "datahub_ingestion_framework"
+DEFAULT_SOURCE_DIRECTORY = os.getenv(
+    "APPLICATION_SOURCE_DIR", ""
+).strip()
 
-DEFAULT_OUTPUT_DIRECTORY = "dist"
+DEFAULT_OUTPUT_DIRECTORY = os.getenv(
+    "ARTIFACT_OUTPUT_DIR", ""
+).strip()
 
 
-# ============================================================
-# GIT UTILITIES
-# ============================================================
+# ==========================================================
+# GIT OPERATIONS
+# ==========================================================
 
 def run_git(*args, cwd=None):
-    """Execute a Git command."""
 
     result = subprocess.run(
         ["git", *args],
@@ -51,36 +45,105 @@ def run_git(*args, cwd=None):
 
 
 def get_repository_root():
-    """Identify the Git repository root."""
+
+    output = run_git(
+        "rev-parse",
+        "--show-toplevel"
+    )
 
     return Path(
-        run_git(
-            "rev-parse",
-            "--show-toplevel"
-        ).decode("utf-8").strip()
+        output.decode("utf-8").strip()
     )
 
 
 def get_commit_id(repository_root):
-    """Identify the current Git commit."""
 
-    return run_git(
+    output = run_git(
         "rev-parse",
         "HEAD",
         cwd=repository_root
-    ).decode("utf-8").strip()
+    )
+
+    return output.decode("utf-8").strip()
 
 
-# ============================================================
-# APPLICATION FILE DISCOVERY
-# ============================================================
+# ==========================================================
+# CONFIGURATION VALIDATION
+# ==========================================================
+
+def validate_relative_path(value, variable_name):
+
+    if not value:
+        raise ValueError(
+            f"{variable_name} is missing"
+        )
+
+    path = PurePosixPath(value)
+
+    if (
+        path.is_absolute()
+        or ".." in path.parts
+        or not path.parts
+        or "\\" in value
+        or ":" in value
+    ):
+        raise ValueError(
+            f"{variable_name} must be a valid relative path"
+        )
+
+    return path.as_posix()
+
+
+def validate_configuration(source_directory, output_directory):
+
+    if not ARTIFACT_NAME:
+        raise ValueError(
+            "ARTIFACT_NAME environment variable is missing"
+        )
+
+    if not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*",
+        ARTIFACT_NAME
+    ):
+        raise ValueError(
+            "ARTIFACT_NAME contains invalid characters"
+        )
+
+    source_directory = validate_relative_path(
+        source_directory,
+        "APPLICATION_SOURCE_DIR"
+    )
+
+    output_directory = validate_relative_path(
+        output_directory,
+        "ARTIFACT_OUTPUT_DIR"
+    )
+
+    source_path = PurePosixPath(source_directory)
+
+    output_path = PurePosixPath(output_directory)
+
+    if (
+        source_path == output_path
+        or source_path in output_path.parents
+        or output_path in source_path.parents
+    ):
+        raise ValueError(
+            "Source and output directories must not overlap"
+        )
+
+    return source_directory, output_directory
+
+
+# ==========================================================
+# IDENTIFY COMMITTED APPLICATION FILES
+# ==========================================================
 
 def get_application_files(
     repository_root,
     source_directory,
     commit_id
 ):
-    """Identify application files from the selected Git commit."""
 
     output = run_git(
         "ls-tree",
@@ -93,9 +156,13 @@ def get_application_files(
         cwd=repository_root
     )
 
+    entries = output.split(b"\0")
+
     application_files = []
 
-    for entry in output.split(b"\0"):
+    source_path = PurePosixPath(source_directory)
+
+    for entry in entries:
 
         if not entry:
             continue
@@ -108,70 +175,60 @@ def get_application_files(
 
         file_path = file_path.decode("utf-8")
 
-        # Reject symbolic links and unsupported Git objects
-        if object_type != "blob" or mode not in (
-            "100644",
-            "100755"
+        # Reject symlinks and Git submodules
+        if (
+            mode not in {"100644", "100755"}
+            or object_type != "blob"
         ):
             raise ValueError(
-                f"Unsupported application file: {file_path}"
+                f"Unsupported Git object: {file_path}"
             )
 
-        # Remove application root from artifact paths
         relative_path = PurePosixPath(
             file_path
-        ).relative_to(
-            PurePosixPath(source_directory)
+        ).relative_to(source_path)
+
+        artifact_path = (
+            f"application/{relative_path.as_posix()}"
         )
 
         application_files.append({
             "source_path": file_path,
-            "artifact_path": relative_path.as_posix(),
+            "artifact_path": artifact_path,
             "object_id": object_id
         })
 
-    if not application_files:
-        raise ValueError(
-            f"No committed application files found "
-            f"in {source_directory}"
-        )
-
-    return sorted(
-        application_files,
+    application_files.sort(
         key=lambda item: item["artifact_path"]
     )
 
+    if not application_files:
+        raise ValueError(
+            f"No committed application files found in "
+            f"{source_directory}"
+        )
 
-# ============================================================
-# CHECKSUM UTILITIES
-# ============================================================
-
-def calculate_file_checksum(file_path):
-    """Generate SHA256 checksum for a file."""
-
-    sha256 = hashlib.sha256()
-
-    with open(file_path, "rb") as file:
-
-        for chunk in iter(
-            lambda: file.read(1024 * 1024),
-            b""
-        ):
-            sha256.update(chunk)
-
-    return sha256.hexdigest()
+    return application_files
 
 
-# ============================================================
-# ARTIFACT GENERATION
-# ============================================================
+# ==========================================================
+# CALCULATE SHA256 CHECKSUM
+# ==========================================================
+
+def calculate_checksum(content):
+
+    return hashlib.sha256(content).hexdigest()
+
+
+# ==========================================================
+# BUILD DEPLOYMENT ARTIFACT
+# ==========================================================
 
 def build_artifact(
     repository_root,
     source_directory,
     output_directory
 ):
-    """Generate a versioned application artifact."""
 
     commit_id = get_commit_id(repository_root)
 
@@ -181,7 +238,9 @@ def build_artifact(
         commit_id
     )
 
-    output_directory.mkdir(
+    output_path = repository_root / output_directory
+
+    output_path.mkdir(
         parents=True,
         exist_ok=True
     )
@@ -190,9 +249,7 @@ def build_artifact(
         f"{ARTIFACT_NAME}_{commit_id}.zip"
     )
 
-    artifact_path = (
-        output_directory / artifact_filename
-    )
+    artifact_path = output_path / artifact_filename
 
     manifest = {
         "artifact_name": ARTIFACT_NAME,
@@ -206,68 +263,53 @@ def build_artifact(
         "files": []
     }
 
-    print("=" * 60)
-    print("DataHub Artifact Generation")
-    print("=" * 60)
-
-    print(f"Git Commit ID    : {commit_id}")
-    print(f"Source Directory : {source_directory}")
-    print(f"Total Files      : {len(application_files)}")
-
-    # Create ZIP deployment package
+    # Generate ZIP using exact committed Git file contents
     with zipfile.ZipFile(
         artifact_path,
         mode="w",
         compression=zipfile.ZIP_DEFLATED
     ) as artifact:
 
-        for file_info in application_files:
+        for application_file in application_files:
 
-            # Read exact committed content from Git
             file_content = run_git(
                 "cat-file",
                 "blob",
-                file_info["object_id"],
+                application_file["object_id"],
                 cwd=repository_root
             )
 
-            artifact_file_path = (
-                f"application/{file_info['artifact_path']}"
-            )
+            artifact.write if False else None
 
             artifact.writestr(
-                artifact_file_path,
+                application_file["artifact_path"],
                 file_content
             )
 
             manifest["files"].append({
-                "path": artifact_file_path,
+                "path": application_file["artifact_path"],
                 "size_bytes": len(file_content),
-                "sha256": hashlib.sha256(
-                    file_content
-                ).hexdigest()
+                "sha256": calculate_checksum(file_content)
             })
 
             print(
-                f"PACKAGED: {artifact_file_path}"
+                f"PACKAGED: "
+                f"{application_file['source_path']}"
             )
 
-        # Add deployment manifest to ZIP
+        # Include manifest inside deployment artifact
         artifact.writestr(
             "manifest.json",
-            json.dumps(
-                manifest,
-                indent=4
-            )
+            json.dumps(manifest, indent=4)
         )
 
-    # Generate artifact checksum
-    artifact_checksum = calculate_file_checksum(
-        artifact_path
+    # Generate checksum for complete ZIP artifact
+    artifact_checksum = calculate_checksum(
+        artifact_path.read_bytes()
     )
 
-    checksum_path = output_directory / (
-        f"{artifact_filename}.sha256"
+    checksum_path = Path(
+        f"{artifact_path}.sha256"
     )
 
     checksum_path.write_text(
@@ -275,91 +317,85 @@ def build_artifact(
         encoding="utf-8"
     )
 
-    print("=" * 60)
-    print("Artifact Generation Summary")
-    print("=" * 60)
-
-    print("Status           : SUCCESS")
-    print(f"Artifact         : {artifact_path}")
-    print(f"Checksum File    : {checksum_path}")
-    print(f"Git Commit ID    : {commit_id}")
-    print(f"Total Files      : {len(application_files)}")
-    print(f"SHA256           : {artifact_checksum}")
-    print(
-        f"Artifact Size    : "
-        f"{artifact_path.stat().st_size} bytes"
-    )
-
-    print("=" * 60)
-
-    return artifact_path
+    return {
+        "status": "SUCCESS",
+        "artifact_name": ARTIFACT_NAME,
+        "git_commit_id": commit_id,
+        "source_directory": source_directory,
+        "total_files": len(application_files),
+        "artifact_path": str(artifact_path),
+        "checksum_path": str(checksum_path),
+        "artifact_size_bytes": artifact_path.stat().st_size,
+        "sha256": artifact_checksum
+    }
 
 
-# ============================================================
+# ==========================================================
 # MAIN EXECUTION
-# ============================================================
+# ==========================================================
 
 def main():
 
     parser = argparse.ArgumentParser(
-        description="Build DataHub deployment artifact"
+        description="DataHub Deployment Artifact Builder"
     )
 
     parser.add_argument(
         "--source",
-        default=DEFAULT_SOURCE_DIRECTORY,
-        help="Application source directory"
+        default=DEFAULT_SOURCE_DIRECTORY
     )
 
     parser.add_argument(
         "--output",
-        default=DEFAULT_OUTPUT_DIRECTORY,
-        help="Artifact output directory"
+        default=DEFAULT_OUTPUT_DIRECTORY
     )
 
     args = parser.parse_args()
 
     try:
 
+        source_directory, output_directory = (
+            validate_configuration(
+                args.source,
+                args.output
+            )
+        )
+
         repository_root = get_repository_root()
 
-        source_directory = PurePosixPath(
-            args.source.replace("\\", "/")
-        )
+        print("=" * 60)
+        print("BUILDING DEPLOYMENT ARTIFACT")
+        print("=" * 60)
 
-        if (
-            source_directory.is_absolute()
-            or ".." in source_directory.parts
-            or not source_directory.parts
-            or ":" in source_directory.as_posix()
-        ):
-            raise ValueError(
-                "Source must be a repository-relative directory"
-            )
+        print(f"Artifact Name     : {ARTIFACT_NAME}")
+        print(f"Source Directory  : {source_directory}")
+        print(f"Output Directory  : {output_directory}")
 
-        output_directory = (
-            repository_root / args.output
-        )
-
-        build_artifact(
+        summary = build_artifact(
             repository_root,
-            source_directory.as_posix(),
+            source_directory,
             output_directory
         )
+
+        print("=" * 60)
+        print("ARTIFACT BUILD SUMMARY")
+        print("=" * 60)
+
+        print(json.dumps(summary, indent=4))
+
+        print("\nArtifact generation completed successfully")
 
         return 0
 
     except Exception as error:
 
-        print("=" * 60)
-        print("Artifact Generation FAILED")
-        print(f"Error Type : {type(error).__name__}")
-        print(f"Error      : {error}")
-        print("=" * 60)
+        print(
+            f"Artifact generation failed: {error}",
+            file=sys.stderr
+        )
 
         return 1
 
 
 if __name__ == "__main__":
-
     sys.exit(main())

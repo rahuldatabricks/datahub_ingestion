@@ -16,12 +16,26 @@ on:
 # ==========================================================
 
 permissions:
+  # Grant read-only repository access to the workflow token.
   contents: read
 
 # Prevent simultaneous deployments to the DEV workspace
 concurrency:
   group: datahub-dev-deployment
+  # Allow an active deployment to finish before another starts.
   cancel-in-progress: false
+
+# Common non-sensitive settings from Settings -> Secrets and variables
+# -> Actions -> Variables. These are shared by build and deployment jobs.
+env:
+  # Relative application folder inside the repository.
+  APPLICATION_SOURCE_DIR: ${{ vars.APPLICATION_SOURCE_DIR }}
+  # Base artifact name; the commit SHA is appended during build.
+  ARTIFACT_NAME: ${{ vars.ARTIFACT_NAME }}
+  # Local runner directory for generated and downloaded artifacts.
+  ARTIFACT_OUTPUT_DIR: ${{ vars.ARTIFACT_OUTPUT_DIR }}
+  # Number of days GitHub retains the artifact.
+  ARTIFACT_RETENTION_DAYS: ${{ vars.ARTIFACT_RETENTION_DAYS }}
 
 jobs:
 
@@ -48,10 +62,12 @@ jobs:
     # Execute only after CI validation succeeds
     needs: ci-validation
 
+    # Use a fresh GitHub-hosted Linux runner for this job.
     runs-on: ubuntu-latest
 
     timeout-minutes: 15
 
+    # Expose build metadata to the dependent deployment job.
     outputs:
 
       artifact_name: ${{ steps.artifact_details.outputs.artifact_name }}
@@ -65,11 +81,15 @@ jobs:
       # ----------------------------------------------------
 
       - name: Checkout source code
+        # Prebuilt GitHub Action: downloads repository files onto the runner.
         uses: actions/checkout@v4
 
         with:
+          # Checkout the exact commit that triggered deployment.
           ref: ${{ github.sha }}
+          # Fetch complete history instead of a shallow checkout.
           fetch-depth: 0
+          # Avoid retaining checkout credentials in local Git configuration.
           persist-credentials: false
 
       # ----------------------------------------------------
@@ -77,14 +97,28 @@ jobs:
       # ----------------------------------------------------
 
       - name: Setup Python
+        # Prebuilt GitHub Action: installs the requested Python version.
         uses: actions/setup-python@v5
 
         with:
-          python-version: '3.11'
+          # Read Python version from repository variables, not a hardcoded value.
+          python-version: ${{ vars.PYTHON_VERSION }}
 
       # ----------------------------------------------------
       # Generate deployment artifact
       # ----------------------------------------------------
+
+      - name: Validate artifact configuration
+        run: |
+          # Fail before building if repository variables are missing.
+          : "${APPLICATION_SOURCE_DIR:?Missing APPLICATION_SOURCE_DIR}"
+          : "${ARTIFACT_NAME:?Missing ARTIFACT_NAME}"
+          : "${ARTIFACT_OUTPUT_DIR:?Missing ARTIFACT_OUTPUT_DIR}"
+          # Public repository artifact retention must be 1-90 days.
+          if [[ ! "$ARTIFACT_RETENTION_DAYS" =~ ^[1-9][0-9]?$ ]] || [ "$ARTIFACT_RETENTION_DAYS" -gt 90 ]; then
+            echo "Invalid ARTIFACT_RETENTION_DAYS"
+            exit 1
+          fi
 
       - name: Build deployment artifact
 
@@ -94,33 +128,34 @@ jobs:
           echo "========================================"
 
           python cicd/build_artifact.py \
-            --source datahub_ingestion_framework \
-            --output dist
+            --source "$APPLICATION_SOURCE_DIR" \
+            --output "$ARTIFACT_OUTPUT_DIR"
 
       # ----------------------------------------------------
       # Identify generated artifact
       # ----------------------------------------------------
 
       - name: Resolve artifact details
+        # Step identifier used to reference outputs in subsequent steps.
         id: artifact_details
 
         run: |
 
-          ARTIFACT_NAME="datahub_ingestion_${GITHUB_SHA}"
+          VERSIONED_ARTIFACT_NAME="${ARTIFACT_NAME}_${GITHUB_SHA}"
 
-          ARTIFACT_FILENAME="${ARTIFACT_NAME}.zip"
+          ARTIFACT_FILENAME="${VERSIONED_ARTIFACT_NAME}.zip"
 
           # Verify required files exist
-          test -f "dist/$ARTIFACT_FILENAME"
+          test -f "$ARTIFACT_OUTPUT_DIR/$ARTIFACT_FILENAME"
 
-          test -f "dist/$ARTIFACT_FILENAME.sha256"
+          test -f "$ARTIFACT_OUTPUT_DIR/$ARTIFACT_FILENAME.sha256"
 
-          echo "Artifact Name: $ARTIFACT_NAME"
+          echo "Artifact Name: $VERSIONED_ARTIFACT_NAME"
 
           echo "Artifact Filename: $ARTIFACT_FILENAME"
 
           # Pass artifact details to deployment job
-          echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=$VERSIONED_ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
 
           echo "artifact_filename=$ARTIFACT_FILENAME" >> "$GITHUB_OUTPUT"
 
@@ -131,16 +166,17 @@ jobs:
       - name: Verify artifact checksum
 
         run: |
-          cd dist
+          cd "$ARTIFACT_OUTPUT_DIR"
 
           sha256sum -c \
-            "datahub_ingestion_${GITHUB_SHA}.zip.sha256"
+            "${ARTIFACT_NAME}_${GITHUB_SHA}.zip.sha256"
 
       # ----------------------------------------------------
       # Store artifact in GitHub Actions
       # ----------------------------------------------------
 
       - name: Upload deployment artifact
+        # Prebuilt GitHub Action: stores the ZIP and checksum for later jobs.
         uses: actions/upload-artifact@v4
 
         with:
@@ -148,12 +184,14 @@ jobs:
           name: ${{ steps.artifact_details.outputs.artifact_name }}
 
           path: |
-            dist/${{ steps.artifact_details.outputs.artifact_filename }}
-            dist/${{ steps.artifact_details.outputs.artifact_filename }}.sha256
+            ${{ env.ARTIFACT_OUTPUT_DIR }}/${{ steps.artifact_details.outputs.artifact_filename }}
+            ${{ env.ARTIFACT_OUTPUT_DIR }}/${{ steps.artifact_details.outputs.artifact_filename }}.sha256
 
+          # Fail if the expected deployment artifact is missing.
           if-no-files-found: error
 
-          retention-days: 30
+          # Convert the repository variable to a numeric retention period.
+          retention-days: ${{ fromJSON(vars.ARTIFACT_RETENTION_DAYS) }}
 
 
   # ========================================================
@@ -167,6 +205,7 @@ jobs:
     # Execute only after successful artifact generation
     needs: build-artifact
 
+    # Use a fresh GitHub-hosted Linux runner for this job.
     runs-on: ubuntu-latest
 
     timeout-minutes: 30
@@ -182,10 +221,13 @@ jobs:
       # ----------------------------------------------------
 
       - name: Checkout deployment scripts
+        # Prebuilt GitHub Action: downloads repository files onto the runner.
         uses: actions/checkout@v4
 
         with:
+          # Checkout the exact commit that triggered deployment.
           ref: ${{ github.sha }}
+          # Avoid retaining checkout credentials in local Git configuration.
           persist-credentials: false
 
       # ----------------------------------------------------
@@ -193,10 +235,12 @@ jobs:
       # ----------------------------------------------------
 
       - name: Setup Python
+        # Prebuilt GitHub Action: installs the requested Python version.
         uses: actions/setup-python@v5
 
         with:
-          python-version: '3.11'
+          # Read Python version from repository variables, not a hardcoded value.
+          python-version: ${{ vars.PYTHON_VERSION }}
 
       # ----------------------------------------------------
       # Install deployment dependencies
@@ -213,13 +257,14 @@ jobs:
       # ----------------------------------------------------
 
       - name: Download deployment artifact
+        # Prebuilt GitHub Action: retrieves the artifact from this workflow run.
         uses: actions/download-artifact@v4
 
         with:
 
           name: ${{ needs.build-artifact.outputs.artifact_name }}
 
-          path: dist
+          path: ${{ env.ARTIFACT_OUTPUT_DIR }}
 
       # ----------------------------------------------------
       # Verify downloaded artifact
@@ -231,8 +276,9 @@ jobs:
           ARTIFACT_FILENAME: ${{ needs.build-artifact.outputs.artifact_filename }}
 
         run: |
-          cd dist
+          cd "$ARTIFACT_OUTPUT_DIR"
 
+          # Verify downloaded ZIP bytes match the checksum created during build.
           sha256sum -c "$ARTIFACT_FILENAME.sha256"
 
       # ----------------------------------------------------
@@ -242,10 +288,13 @@ jobs:
       - name: Validate DEV configuration
 
         env:
+          # DEV workspace URL from environment secrets.
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_DEV_HOST }}
 
+          # DEV authentication credential; never print its value.
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_DEV_TOKEN }}
 
+          # Destination folder from the DEV environment variables.
           DATABRICKS_DEPLOY_PATH: ${{ vars.DATABRICKS_DEPLOY_PATH }}
 
         run: |
@@ -279,12 +328,13 @@ jobs:
 
           ARTIFACT_FILENAME: ${{ needs.build-artifact.outputs.artifact_filename }}
 
+          # Destination folder from the DEV environment variables.
           DATABRICKS_DEPLOY_PATH: ${{ vars.DATABRICKS_DEPLOY_PATH }}
 
         run: |
 
           python cicd/deploy_workspace.py \
-            --artifact "dist/$ARTIFACT_FILENAME" \
+            --artifact "$ARTIFACT_OUTPUT_DIR/$ARTIFACT_FILENAME" \
             --environment DEV \
             --target-path "$DATABRICKS_DEPLOY_PATH" \
             --mode PLAN \
@@ -299,10 +349,13 @@ jobs:
 
         env:
 
+          # DEV workspace URL from environment secrets.
           DATABRICKS_HOST: ${{ secrets.DATABRICKS_DEV_HOST }}
 
+          # DEV authentication credential; never print its value.
           DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_DEV_TOKEN }}
 
+          # Destination folder from the DEV environment variables.
           DATABRICKS_DEPLOY_PATH: ${{ vars.DATABRICKS_DEPLOY_PATH }}
 
           ARTIFACT_FILENAME: ${{ needs.build-artifact.outputs.artifact_filename }}
@@ -310,7 +363,7 @@ jobs:
         run: |
 
           python cicd/deploy_workspace.py \
-            --artifact "dist/$ARTIFACT_FILENAME" \
+            --artifact "$ARTIFACT_OUTPUT_DIR/$ARTIFACT_FILENAME" \
             --environment DEV \
             --target-path "$DATABRICKS_DEPLOY_PATH" \
             --mode APPLY \
@@ -322,6 +375,7 @@ jobs:
 
       - name: Display DEV deployment summary
 
+        # Run the summary even after failure, unless the run was cancelled.
         if: ${{ !cancelled() }}
 
         env:
