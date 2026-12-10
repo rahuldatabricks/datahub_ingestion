@@ -1,0 +1,2 @@
+# Databricks workspace connectivity and deployment
+databricks-sdk==0.174.0

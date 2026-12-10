@@ -1,0 +1,311 @@
+name: DataHub CI Validation  # Workflow name displayed in GitHub Actions
+
+on:
+  push:        #When a developer pushes code to a feature branch
+    branches:
+      - 'feature/**'
+
+  pull_request: #When a PR targeting dv is opened, reopened or updated with new commits
+    branches:
+      - dv
+
+  workflow_call: #When another workflow calls this workflow
+
+permissions:
+  contents: read
+
+jobs:
+  ci-validation:
+    name: DataHub CI Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+
+      # ======================================================
+      # INITIALIZATION
+      # ======================================================
+
+      - name: Checkout source code
+        uses: actions/checkout@v4            #prebuilt GitHub Action
+        with:
+          fetch-depth: 0                    #Download complete Git history for change detection
+          persist-credentials: false        #Do not retain GitHub credentials after checkout
+
+      - name: Display execution details
+        run: |
+          echo "========================================"
+          echo "DataHub CI Validation"
+          echo "========================================"
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Git Reference: $GITHUB_REF"
+          echo "Commit ID: $GITHUB_SHA"
+          echo "Trigger Event: $GITHUB_EVENT_NAME"
+          echo "Workflow: $GITHUB_WORKFLOW"
+          echo "Run ID: $GITHUB_RUN_ID"
+          echo "Run Number: $GITHUB_RUN_NUMBER"
+          echo "Runner OS: $RUNNER_OS"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5      #prebuilt GitHub Action
+        with:
+          python-version: '3.11'
+
+      - name: Verify Python installation
+        run: |                             #run used for custom shell or Python commands
+          python --version
+          pip --version
+
+      - name: Display repository files
+        run: |
+          pwd
+          ls -la
+          git ls-files
+
+      # ======================================================
+      # CHANGE DETECTION
+      # ======================================================
+
+      # Identify the base and head Git commits for change detection
+      - name: Resolve Git revisions
+        id: git_revisions                  #Unique step ID used to reference its output
+
+        env:
+          EVENT_NAME: ${{ github.event_name }}                  #GitHub trigger event
+          PUSH_BEFORE: ${{ github.event.before }}               #Commit before push
+          PUSH_AFTER: ${{ github.event.after }}                 #Commit after push
+          PR_BASE: ${{ github.event.pull_request.base.sha }}    #Target branch commit
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}    #Source branch commit
+
+        run: |
+
+          # Pull request: Compare feature branch against common ancestor
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+
+            BASE_SHA=$(git merge-base "$PR_BASE" "$PR_HEAD")
+            HEAD_SHA="$PR_HEAD"
+
+          # Push: Compare previous commit against latest commit
+          elif [ "$EVENT_NAME" = "push" ]; then
+
+            BASE_SHA="$PUSH_BEFORE"
+            HEAD_SHA="$PUSH_AFTER"
+
+            # Handle the first push of a new branch
+            # Use an empty Git tree when the previous SHA contains only zeros
+            if [[ "$BASE_SHA" =~ ^0+$ ]]; then
+              BASE_SHA=$(git hash-object -w -t tree /dev/null)
+            fi
+
+          # Stop execution if the event is unsupported
+          else
+
+            echo "Unsupported event: $EVENT_NAME"
+            exit 1
+
+          fi
+
+          # Display resolved Git commits
+          echo "Base commit: $BASE_SHA"
+          echo "Head commit: $HEAD_SHA"
+
+          # Pass resolved commit values to subsequent workflow steps
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      # Execute custom Python script to identify and classify changed files
+      - name: Detect changed files
+        id: detect_changes
+
+        env:
+          BASE_SHA: ${{ steps.git_revisions.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.git_revisions.outputs.head_sha }}
+
+        # Pass base commit, head commit and output filename to Python script
+        run: |
+          python cicd/detect_changes.py \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --output change_summary.json
+
+      # ======================================================
+      # SECURITY VALIDATION - RESTRICTED FILES
+      # ======================================================
+
+      # Validate all Git-tracked files against restricted file rules
+      # Execute regardless of whether application changes are detected
+      # Block credential files, private key files and restricted directories
+      - name: Validate repository security
+        id: validate_security
+
+        run: |
+          echo "========================================"
+          echo "Restricted File Validation"
+          echo "========================================"
+
+          python cicd/validate_security.py \
+            --output security_summary.json
+
+      # Exit code 0 = Security validation successful
+      # Exit code 1 = Restricted files detected
+      # Exit code 2 = Security validation execution error
+      # Non-zero exit codes fail the workflow and block PR merge
+
+      # ======================================================
+      # SECURITY VALIDATION - GITLEAKS INSTALLATION
+      # ======================================================
+
+      # Install Gitleaks on the temporary GitHub Ubuntu runner
+      # Use a fixed version for consistent execution
+      - name: Install Gitleaks
+        id: install_gitleaks
+
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+
+        run: |
+          echo "========================================"
+          echo "Installing Gitleaks"
+          echo "========================================"
+
+          # Download Gitleaks release
+          curl --fail --silent --show-error --location \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+
+          # Create temporary installation directory
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+
+          # Extract Gitleaks executable
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" \
+            -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+
+          # Provide execution permission
+          chmod +x "$RUNNER_TEMP/gitleaks-bin/gitleaks"
+
+          # Add Gitleaks installation directory to runner PATH
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+
+          echo "Gitleaks installation completed"
+
+      # Verify Gitleaks installation before executing security scans
+      - name: Verify Gitleaks installation
+        id: verify_gitleaks
+
+        run: |
+          echo "========================================"
+          echo "Verifying Gitleaks Installation"
+          echo "========================================"
+
+          command -v gitleaks
+          gitleaks version
+
+      # ======================================================
+      # SECURITY VALIDATION - CURRENT FILE SECRET SCANNING
+      # ======================================================
+
+      # Scan current repository files for hardcoded credentials
+      # Detect passwords, API keys, tokens and client secrets
+      # Use default rules and custom rules from .gitleaks.toml
+      # Redact detected secret values
+      - name: Scan current files for secrets
+        id: scan_current_files
+
+        run: |
+          echo "========================================"
+          echo "Scanning Current Repository Files"
+          echo "========================================"
+
+          gitleaks dir . \
+            --config .gitleaks.toml \
+            --redact=100 \
+            --exit-code 1 \
+            --report-format json \
+            --report-path "$RUNNER_TEMP/gitleaks_directory_report.json"
+
+          echo "Current file secret scanning completed"
+
+      # ======================================================
+      # SECURITY VALIDATION - GIT HISTORY SECRET SCANNING
+      # ======================================================
+
+      # Scan Git history for hardcoded credentials
+      # Detect secrets committed and subsequently deleted
+      # Scan all Git references available in the runner
+      # Execute even if current file scanning fails
+      # Execute only if Gitleaks installation was verified
+      - name: Scan Git history for secrets
+        id: scan_git_history
+
+        if: ${{ !cancelled() && steps.verify_gitleaks.outcome == 'success' }}
+
+        run: |
+          echo "========================================"
+          echo "Scanning Git Commit History"
+          echo "========================================"
+
+          gitleaks git . \
+            --config .gitleaks.toml \
+            --log-opts="--all" \
+            --redact=100 \
+            --exit-code 1 \
+            --report-format json \
+            --report-path "$RUNNER_TEMP/gitleaks_history_report.json"
+
+          echo "Git history secret scanning completed"
+
+      # ======================================================
+      # FINAL VALIDATION SUMMARY
+      # ======================================================
+
+      # Display final summary even if an earlier validation step fails
+      # Display actual execution status of each validation step
+      - name: Display validation summary
+        if: ${{ !cancelled() }}
+
+        env:
+          CHANGE_DETECTION_STATUS: ${{ steps.detect_changes.outcome }}
+          RESTRICTED_FILE_STATUS: ${{ steps.validate_security.outcome }}
+          GITLEAKS_INSTALLATION_STATUS: ${{ steps.install_gitleaks.outcome }}
+          GITLEAKS_VERIFICATION_STATUS: ${{ steps.verify_gitleaks.outcome }}
+          CURRENT_FILE_SCAN_STATUS: ${{ steps.scan_current_files.outcome }}
+          GIT_HISTORY_SCAN_STATUS: ${{ steps.scan_git_history.outcome }}
+          JOB_STATUS: ${{ job.status }}
+
+        run: |
+          echo "========================================"
+          echo "DataHub CI Validation Summary"
+          echo "========================================"
+
+          echo "Change Detection           : $CHANGE_DETECTION_STATUS"
+          echo "Restricted File Validation : $RESTRICTED_FILE_STATUS"
+          echo "Gitleaks Installation      : $GITLEAKS_INSTALLATION_STATUS"
+          echo "Gitleaks Verification      : $GITLEAKS_VERIFICATION_STATUS"
+          echo "Current File Secret Scan   : $CURRENT_FILE_SCAN_STATUS"
+          echo "Git History Secret Scan    : $GIT_HISTORY_SCAN_STATUS"
+
+          echo "----------------------------------------"
+          echo "Overall CI Status          : $JOB_STATUS"
+          echo "========================================"
+
+          # Fail final validation if any required check did not succeed
+          if [[ "$JOB_STATUS" != "success" ||
+                "$CHANGE_DETECTION_STATUS" != "success" ||
+                "$RESTRICTED_FILE_STATUS" != "success" ||
+                "$GITLEAKS_INSTALLATION_STATUS" != "success" ||
+                "$GITLEAKS_VERIFICATION_STATUS" != "success" ||
+                "$CURRENT_FILE_SCAN_STATUS" != "success" ||
+                "$GIT_HISTORY_SCAN_STATUS" != "success" ]]; then
+
+            echo "CI VALIDATION FAILED"
+            exit 1
+
+          fi
+
+          echo "CI VALIDATION SUCCESSFUL"
+
+      # Temporary step to test branch protection
+      #- name: Intentional CI failure test
+      #  run: |
+      #    echo "Testing CI failure and merge restriction"
+      #    exit 1

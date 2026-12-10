@@ -1,0 +1,69 @@
+version: 1
+
+job:
+  enabled: true
+  compute: serverless
+  max_concurrent_runs: 1
+  max_retries: 0
+  timeout_seconds: 3600
+
+pipeline:
+  name: customer_ingestion
+  description: Customer CSV ingestion pipeline
+  enabled: true
+
+source:
+  type: file
+  format: csv
+  directory: customer
+  file_pattern: "*.txt"
+  options:
+    header: true
+    delimiter: ","
+    inferSchema: true
+    encoding: UTF-8
+
+schema:
+  auto_detect: true
+  enforcement: true
+  evolution: false
+
+bronze:
+  enabled: true
+  table: customer_raw
+  write_mode: append
+  metadata:
+    enabled: true
+
+data_quality:
+  enabled: false
+  checks: []
+
+transformations:
+  enabled: false
+  rules: []
+
+silver:
+  enabled: false
+  table: customer
+  write_mode: scd1
+  primary_keys: []
+
+quarantine:
+  enabled: false
+  table: customer_rejected
+
+audit:
+  enabled: true
+
+checkpoint:
+  enabled: true
+  strategy: file_tracking
+
+archive:
+  enabled: false
+
+schedule:
+  enabled: false
+  cron: "0 0 8 * * ?"
+  timezone: America/Edmonton

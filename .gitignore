@@ -276,3 +276,17 @@ logs/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# CI/CD generated execution files
+change_summary.json
+security_summary.json
+gitleaks_history_report.json
+deployment_summary.json
+
+# CI/CD generated artifacts
+dist/
+build/
+
+# Deployment generated reports
+deployment_plan.json
+deployment_summary.json

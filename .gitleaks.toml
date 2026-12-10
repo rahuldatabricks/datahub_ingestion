@@ -1,0 +1,64 @@
+title = "DataHub Security Scanning Rules"
+
+# Retain all default Gitleaks security rules
+[extend]
+useDefault = true
+
+
+# ============================================================
+# HARDCODED PASSWORD DETECTION
+# ============================================================
+
+[[rules]]
+id = "datahub-hardcoded-password"
+description = "Hardcoded password detected"
+regex = '''(?i)\b(?:password|passwd|pwd|db_password|database_password)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+secretGroup = 1
+keywords = ["password", "passwd", "pwd"]
+
+
+# ============================================================
+# HARDCODED API KEY DETECTION
+# ============================================================
+
+[[rules]]
+id = "datahub-hardcoded-api-key"
+description = "Hardcoded API key detected"
+regex = '''(?i)\b(?:api_key|apikey|api-key|api_token)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+secretGroup = 1
+keywords = ["api_key", "apikey", "api-key", "api_token"]
+
+
+# ============================================================
+# HARDCODED ACCESS TOKEN DETECTION
+# ============================================================
+
+[[rules]]
+id = "datahub-hardcoded-access-token"
+description = "Hardcoded access token detected"
+regex = '''(?i)\b(?:access_token|auth_token|databricks_token|github_token|databricks_dev_token|databricks_prod_token)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+secretGroup = 1
+keywords = ["token"]
+
+
+# ============================================================
+# HARDCODED CLIENT SECRET DETECTION
+# ============================================================
+
+[[rules]]
+id = "datahub-hardcoded-client-secret"
+description = "Hardcoded client secret detected"
+regex = '''(?i)\b(?:client_secret|secret_key|private_key|aws_secret_access_key)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+secretGroup = 1
+keywords = ["secret", "private_key"]
+
+
+# ============================================================
+# DATABRICKS PERSONAL ACCESS TOKEN DETECTION
+# ============================================================
+
+[[rules]]
+id = "datahub-databricks-pat"
+description = "Potential Databricks personal access token detected"
+regex = '''\bdapi[0-9a-fA-F]{32}\b'''
+keywords = ["dapi"]

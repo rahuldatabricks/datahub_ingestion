@@ -1,0 +1,36 @@
+environment: dev
+
+catalog: datahub
+
+schemas:
+  landing: landing  # for landing files 
+  bronze: bronze    # raw data
+  silver: silver    # clean data
+  audit: audit      # operational and auditing tables
+  quarantine: quarantine  # rejected data 
+
+volumes:
+  source_files: /Volumes/datahub/landing/source_files
+  config_files: /Volumes/datahub/landing/config_files
+  archive_files: /Volumes/datahub/landing/archive_files
+  checkpoints: /Volumes/datahub/landing/checkpoints
+  rejected_files: /Volumes/datahub/landing/rejected_files
+
+audit:
+  execution_table: datahub.audit.pipeline_execution_log
+  step_table: datahub.audit.pipeline_step_log
+  file_table: datahub.audit.file_processing_log
+  watermark_table: datahub.audit.watermark_control
+
+
+deployment:
+  job_name_prefix: datahub
+  execution_notebook: run_bronze_pipeline
+  registry_table: datahub.audit.pipeline_registry
+  registration_log_table: datahub.audit.pipeline_registration_log
+  registered_config_directory: /Volumes/datahub/landing/config_files/registered
+  controller:
+    name: datahub_pipeline_registration_controller
+    cron: "0 0/30 * * * ?"
+    timezone: UTC
+    max_concurrent_runs: 1
