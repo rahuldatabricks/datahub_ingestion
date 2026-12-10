@@ -221,3 +221,58 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# ==========================================
+# DataHub - Databricks CI/CD exclusions
+# ==========================================
+
+# Environment-specific secrets
+.env.*
+!.env.example
+
+# Databricks authentication and local state
+.databrickscfg
+.databricks/
+
+# Credentials and secrets
+credentials.json
+credentials/
+secrets/
+secrets.json
+secrets.yaml
+secrets.yml
+service-account*.json
+*service_account*.json
+*credentials*.json
+
+# Certificates and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local Databricks connectivity scripts
+databricks_connect.py
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Temporary files and directories
+*.tmp
+temp/
+logs/
+
+# Local ingestion data
+*.csv
+*.parquet
+*.avro
+*.orc
+
+# Databricks exported archives
+*.dbc
+
+# Operating system files
+.DS_Store
+Thumbs.db
