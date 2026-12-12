@@ -1,0 +1,73 @@
+version: 1
+
+job:
+  enabled: true
+  compute: serverless
+  max_concurrent_runs: 1
+  max_retries: 0
+  timeout_seconds: 3600
+  dependencies:
+    - confluent-kafka
+
+pipeline:
+  name: customer_kafka_ingestion
+  description: Customer Kafka ingestion pipeline
+  enabled: true
+
+source:
+  type: kafka
+  connection: aiven_kafka
+  topic: customer_events
+  execution_mode: batch
+  format: json
+  options:
+    startingOffsets: earliest
+    endingOffsets: latest
+    failOnDataLoss: true
+  connectivity_test:
+    enabled: false
+
+schema:
+  auto_detect: true
+  enforcement: true
+  evolution: false
+
+bronze:
+  enabled: true
+  table: customer_kafka_raw
+  write_mode: append
+  metadata:
+    enabled: true
+
+data_quality:
+  enabled: false
+  checks: []
+
+transformations:
+  enabled: false
+  rules: []
+
+silver:
+  enabled: false
+  table: customer_kafka
+  write_mode: scd1
+  primary_keys: []
+
+quarantine:
+  enabled: false
+  table: customer_kafka_rejected
+
+audit:
+  enabled: true
+
+checkpoint:
+  enabled: true
+  strategy: kafka_offset
+
+archive:
+  enabled: false
+
+schedule:
+  enabled: false
+  cron: "0 0 8 * * ?"
+  timezone: America/Edmonton
