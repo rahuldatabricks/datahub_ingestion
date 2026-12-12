@@ -9,6 +9,8 @@ Responsibilities:
     4. Read multiple source files
     5. Add ingestion metadata columns
     6. Return raw Spark DataFrames
+    7. Read Kafka messages using bounded partition offsets
+    8. Preserve Kafka message metadata and raw payload
 """
 
 import logging
@@ -983,3 +985,134 @@ def read_files(
     )
 
     return combined_df
+
+
+# ======================================================
+# READ KAFKA MESSAGES
+# ======================================================
+
+def read_kafka(
+    spark,
+    runtime_config,
+    dbutils,
+    batch_offsets,
+    run_id,
+    ingestion_ts=None
+):
+
+    from framework.kafka_connector import read_kafka_messages
+
+    source = get_source_config(runtime_config)
+
+    if source.get("type", "file") != "kafka":
+        raise ValueError(
+            "Kafka reader requires source.type=kafka"
+        )
+
+    logger.info(
+        "Preparing Kafka source: %s",
+        source["topic"]
+    )
+
+    kafka_df = read_kafka_messages(
+        spark=spark,
+        runtime_config=runtime_config,
+        dbutils=dbutils,
+        batch_offsets=batch_offsets
+    )
+
+    if kafka_df is None:
+        logger.info(
+            "No new Kafka messages available"
+        )
+        return None
+
+    kafka_df = add_metadata_columns(
+        df=kafka_df,
+        file_metadata={
+            "file_path": runtime_config["resources"]["source_path"]
+        },
+        runtime_config=runtime_config,
+        run_id=run_id,
+        ingestion_ts=ingestion_ts
+    )
+
+    logger.info(
+        "Kafka source DataFrame prepared"
+    )
+
+    logger.info(
+        "Final source schema: %s",
+        kafka_df.schema.simpleString()
+    )
+
+    return kafka_df
+
+# ======================================================
+# READ KAFKA STREAMING MESSAGES
+# ======================================================
+
+def read_kafka_streaming(
+    spark,
+    runtime_config,
+    dbutils,
+    run_id
+):
+    from framework.kafka_connector import read_kafka_stream
+
+    source = get_source_config(runtime_config)
+
+    if source.get("type", "file") != "kafka":
+        raise ValueError(
+            "Kafka reader requires source.type=kafka"
+        )
+
+    if source.get("execution_mode") != "streaming":
+        raise ValueError(
+            "Kafka streaming execution mode is required"
+        )
+
+    logger.info(
+        "Preparing Kafka streaming source: %s",
+        source["topic"]
+    )
+
+    kafka_df = read_kafka_stream(
+        spark=spark,
+        runtime_config=runtime_config,
+        dbutils=dbutils
+    )
+
+    if not kafka_df.isStreaming:
+        raise RuntimeError(
+            "Expected a streaming Kafka DataFrame"
+        )
+
+    kafka_df = add_metadata_columns(
+        df=kafka_df,
+        file_metadata={
+            "file_path": runtime_config["resources"]["source_path"]
+        },
+        runtime_config=runtime_config,
+        run_id=run_id
+    )
+
+    # Use micro-batch processing time instead of job start time.
+    if runtime_config["pipeline"]["bronze"].get(
+        "metadata", {}
+    ).get("enabled", False):
+        kafka_df = kafka_df.withColumn(
+            "_ingestion_ts",
+            F.current_timestamp()
+        )
+
+    logger.info(
+        "Kafka streaming DataFrame prepared"
+    )
+
+    logger.info(
+        "Final source schema: %s",
+        kafka_df.schema.simpleString()
+    )
+
+    return kafka_df

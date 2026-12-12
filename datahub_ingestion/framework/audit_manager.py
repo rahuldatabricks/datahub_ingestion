@@ -260,12 +260,14 @@ def merge_audit_record(
     # inserting record values into the SQL statement.
 
     parameters = {
-        column: record.get(column)
+        column: record[column]
         for column in schema
+        if record.get(column) is not None
     }
 
     source_columns = ",\n".join(
         f"CAST(:{column} AS {data_type}) AS `{column}`"
+        if column in parameters else f"CAST(NULL AS {data_type}) AS `{column}`"
         for column, data_type in schema.items()
     )
 
@@ -558,3 +560,141 @@ def log_file_processing(
         file_metadata["file_name"],
         status
     )
+
+# ============================================================
+# 12. Kafka streaming progress audit
+# ============================================================
+
+STREAMING_PROGRESS_SCHEMA = {
+    "pipeline_name": "STRING",
+    "run_id": "STRING",
+    "query_id": "STRING",
+    "batch_id": "BIGINT",
+    "topic": "STRING",
+    "start_offsets": "STRING",
+    "end_offsets": "STRING",
+    "records_processed": "BIGINT",
+    "input_rows_per_second": "DOUBLE",
+    "processed_rows_per_second": "DOUBLE",
+    "processing_duration_ms": "BIGINT",
+    "status": "STRING",
+    "created_at": "TIMESTAMP",
+    "event_id": "STRING",
+    "trigger_type": "STRING",
+    "window_start_time": "TIMESTAMP",
+    "window_end_time": "TIMESTAMP",
+    "message": "STRING"
+}
+
+
+def initialize_streaming_audit_table(spark, runtime_config):
+    if not is_audit_enabled(runtime_config):
+        return {"status": "SKIPPED"}
+
+    table_name = runtime_config["resources"]["streaming_progress_table"]
+    create_delta_table(spark, table_name, STREAMING_PROGRESS_SCHEMA)
+    existing = {field.name.lower() for field in spark.table(table_name).schema.fields}
+    missing = {name: dtype for name, dtype in STREAMING_PROGRESS_SCHEMA.items()
+               if name.lower() not in existing}
+    if missing:
+        columns = ", ".join(f"`{name}` {dtype}" for name, dtype in missing.items())
+        spark.sql(f"ALTER TABLE {validate_table_name(table_name)} ADD COLUMNS ({columns})")
+    return {"status": "SUCCESS", "table_name": table_name}
+
+
+def log_streaming_progress(spark, runtime_config, run_id, progress):
+    """Persist a completed, nonempty micro-batch progress event."""
+    import json
+
+    if not is_audit_enabled(runtime_config) or not progress:
+        return
+
+    if progress.get("batchId") is None or progress.get("numInputRows") is None:
+        logger.warning("Skipping incomplete Spark progress event")
+        return
+
+    if int(progress["numInputRows"]) <= 0:
+        return
+
+    pipeline = runtime_config["pipeline"]
+    sources = progress.get("sources", [])
+    if len(sources) != 1:
+        raise ValueError("Expected one Kafka streaming source")
+
+    def serialize_offset(value):
+        return value if isinstance(value, str) else json.dumps(value)
+
+    event_end = datetime.fromisoformat(progress["timestamp"].replace("Z", "+00:00")) if progress.get("timestamp") else utc_now()
+    from datetime import timedelta
+    duration = progress.get("durationMs", {}).get("triggerExecution") or 0
+    # Spark progress timestamp is the trigger start time.
+    event_start = event_end
+    event_end = event_start + timedelta(milliseconds=duration)
+    record = {
+        "event_id": f"batch:{progress['id']}:{progress['batchId']}",
+        "trigger_type": pipeline["streaming"]["trigger"]["type"],
+        "window_start_time": event_start,
+        "window_end_time": event_end,
+        "message": "Kafka micro-batch processed",
+        "pipeline_name": pipeline["pipeline"]["name"],
+        "run_id": run_id,
+        "query_id": str(progress["id"]),
+        "batch_id": int(progress["batchId"]),
+        "topic": pipeline["source"]["topic"],
+        "start_offsets": serialize_offset(sources[0].get("startOffset")),
+        "end_offsets": serialize_offset(sources[0].get("endOffset")),
+        "records_processed": int(progress["numInputRows"]),
+        "input_rows_per_second": progress.get("inputRowsPerSecond"),
+        "processed_rows_per_second": progress.get("processedRowsPerSecond"),
+        "processing_duration_ms": progress.get("durationMs", {}).get("triggerExecution"),
+        "status": "SUCCESS",
+        "created_at": utc_now()
+    }
+
+    merge_audit_record(
+        spark=spark,
+        table_name=runtime_config["resources"]["streaming_progress_table"],
+        schema=STREAMING_PROGRESS_SCHEMA,
+        record=record,
+        key_columns=["pipeline_name", "query_id", "batch_id"],
+        update_existing=False
+    )
+
+
+
+def log_streaming_window(spark, runtime_config, run_id, query_id,
+                         window_start, window_end, records, status,
+                         event_key, message, offsets=None):
+    """Persist a confirmed idle window or a reconciled run-level count."""
+    import json
+
+    if not is_audit_enabled(runtime_config):
+        return
+    pipeline = runtime_config["pipeline"]
+    offset_text = (offsets if isinstance(offsets, str) else json.dumps(offsets)) if offsets is not None else None
+    record = {
+        "event_id": f"{run_id}:{event_key}",
+        "pipeline_name": pipeline["pipeline"]["name"],
+        "run_id": run_id,
+        "query_id": str(query_id),
+        "batch_id": None,
+        "topic": pipeline["source"]["topic"],
+        "trigger_type": pipeline["streaming"]["trigger"]["type"],
+        "window_start_time": window_start,
+        "window_end_time": window_end,
+        "start_offsets": offset_text,
+        "end_offsets": offset_text,
+        "records_processed": int(records),
+        "status": status,
+        "message": message,
+        "created_at": utc_now()
+    }
+    merge_audit_record(
+        spark=spark,
+        table_name=runtime_config["resources"]["streaming_progress_table"],
+        schema=STREAMING_PROGRESS_SCHEMA,
+        record=record,
+        key_columns=["pipeline_name", "event_id"],
+        update_existing=False
+    )
+    logger.info("Streaming audit: %s | records=%s | %s", status, records, message)
