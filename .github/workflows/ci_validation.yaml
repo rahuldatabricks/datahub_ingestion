@@ -11,10 +11,11 @@ on:
     branches:
       - 'feature/**'
 
-  # When a PR targeting dv is opened or updated
+  # When a PR targeting DEV or PROD is opened or updated
   pull_request:
     branches:
       - dv
+      - main
 
   # When another workflow calls this workflow
   workflow_call:
