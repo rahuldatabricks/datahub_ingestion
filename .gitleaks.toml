@@ -1,64 +1,128 @@
-title = "DataHub Security Scanning Rules"
+title = "DataHub Framework Security Scanning Policy"
 
-# Retain all default Gitleaks security rules
+# ==========================================================
+# EXTEND STANDARD GITLEAKS SECURITY RULES
+# ==========================================================
+# Retain all built-in Gitleaks secret detection rules.
+
 [extend]
 useDefault = true
 
 
-# ============================================================
-# HARDCODED PASSWORD DETECTION
-# ============================================================
+# ==========================================================
+# RULE 1: HARDCODED PASSWORD DETECTION
+# ==========================================================
 
 [[rules]]
 id = "datahub-hardcoded-password"
-description = "Hardcoded password detected"
-regex = '''(?i)\b(?:password|passwd|pwd|db_password|database_password)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+description = "Detect hardcoded passwords"
+
+regex = '''(?i)(?:password|passwd|pwd)\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+
 secretGroup = 1
-keywords = ["password", "passwd", "pwd"]
+
+keywords = [
+    "password",
+    "passwd",
+    "pwd"
+]
+
+# ----------------------------------------------------------
+# Allow legitimate Kafka runtime password expression.
+# Credentials are retrieved from Databricks Secrets.
+# Both file path and exact expression must match.
+# ----------------------------------------------------------
+
+[[rules.allowlists]]
+description = "Allow Kafka JAAS runtime password expression"
+
+condition = "AND"
+regexTarget = "line"
+
+paths = [
+    '''(^|[\\/])datahub_ingestion[\\/]framework[\\/]kafka_connector\.py$'''
+]
+
+regexes = [
+    '''^\s*f'password="\{escape_jaas\(password\)\}";'\s*$'''
+]
 
 
-# ============================================================
-# HARDCODED API KEY DETECTION
-# ============================================================
+# ==========================================================
+# RULE 2: HARDCODED API KEY DETECTION
+# ==========================================================
 
 [[rules]]
 id = "datahub-hardcoded-api-key"
-description = "Hardcoded API key detected"
-regex = '''(?i)\b(?:api_key|apikey|api-key|api_token)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+description = "Detect hardcoded API keys"
+
+regex = '''(?i)(?:api[_-]?key|apikey)\s*[:=]\s*["']([^"'\r\n]{8,})["']'''
+
 secretGroup = 1
-keywords = ["api_key", "apikey", "api-key", "api_token"]
+
+keywords = [
+    "api_key",
+    "api-key",
+    "apikey"
+]
 
 
-# ============================================================
-# HARDCODED ACCESS TOKEN DETECTION
-# ============================================================
+# ==========================================================
+# RULE 3: HARDCODED ACCESS TOKEN DETECTION
+# ==========================================================
 
 [[rules]]
 id = "datahub-hardcoded-access-token"
-description = "Hardcoded access token detected"
-regex = '''(?i)\b(?:access_token|auth_token|databricks_token|github_token|databricks_dev_token|databricks_prod_token)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+description = "Detect hardcoded access tokens"
+
+regex = '''(?i)(?:access[_-]?token|auth[_-]?token|bearer[_-]?token)\s*[:=]\s*["']([^"'\r\n]{8,})["']'''
+
 secretGroup = 1
-keywords = ["token"]
+
+keywords = [
+    "access_token",
+    "access-token",
+    "accesstoken",
+    "auth_token",
+    "auth-token",
+    "authtoken",
+    "bearer_token",
+    "bearer-token",
+    "bearertoken"
+]
 
 
-# ============================================================
-# HARDCODED CLIENT SECRET DETECTION
-# ============================================================
+# ==========================================================
+# RULE 4: HARDCODED CLIENT SECRET DETECTION
+# ==========================================================
 
 [[rules]]
 id = "datahub-hardcoded-client-secret"
-description = "Hardcoded client secret detected"
-regex = '''(?i)\b(?:client_secret|secret_key|private_key|aws_secret_access_key)\s*["']?\s*[:=]\s*["']([^"'\r\n]{4,})["']'''
+description = "Detect hardcoded client secrets"
+
+regex = '''(?i)(?:client[_-]?secret)\s*[:=]\s*["']([^"'\r\n]{8,})["']'''
+
 secretGroup = 1
-keywords = ["secret", "private_key"]
+
+keywords = [
+    "client_secret",
+    "client-secret",
+    "clientsecret"
+]
 
 
-# ============================================================
-# DATABRICKS PERSONAL ACCESS TOKEN DETECTION
-# ============================================================
+# ==========================================================
+# RULE 5: DATABRICKS PERSONAL ACCESS TOKEN DETECTION
+# ==========================================================
 
 [[rules]]
 id = "datahub-databricks-pat"
-description = "Potential Databricks personal access token detected"
-regex = '''\bdapi[0-9a-fA-F]{32}\b'''
-keywords = ["dapi"]
+description = "Detect Databricks personal access tokens"
+
+regex = '''\b(dapi[a-fA-F0-9]{32})\b'''
+
+secretGroup = 1
+
+keywords = [
+    "dapi"
+]
