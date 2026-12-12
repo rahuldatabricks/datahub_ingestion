@@ -905,3 +905,59 @@ def load_bronze(
     )
 
     return result
+
+# ======================================================
+# START KAFKA BRONZE STREAMING QUERY
+# ======================================================
+
+def load_bronze_stream(spark, bronze_df, runtime_config):
+    """Start the Delta streaming sink and return its StreamingQuery."""
+    from framework.checkpoint_manager import resolve_streaming_checkpoint
+
+    pipeline = runtime_config["pipeline"]
+    source = pipeline["source"]
+    streaming = pipeline["streaming"]
+
+    if source.get("type") != "kafka" or source.get("execution_mode") != "streaming":
+        raise ValueError("Kafka streaming execution mode is required")
+
+    if not is_bronze_enabled(runtime_config) or not streaming.get("enabled"):
+        raise ValueError("Bronze and streaming must be enabled")
+
+    if not bronze_df.isStreaming:
+        raise ValueError("Expected a streaming DataFrame")
+
+    if get_bronze_config(runtime_config).get("write_mode") != "append":
+        raise ValueError("Streaming Bronze write mode must be append")
+
+    if streaming.get("output_mode") != "append":
+        raise ValueError("Streaming output mode must be append")
+
+    trigger = streaming["trigger"]
+    trigger_type = trigger.get("type")
+    if trigger_type not in ("processing_time", "available_now"):
+        raise ValueError("Unsupported streaming trigger type")
+    checkpoint_path = resolve_streaming_checkpoint(runtime_config)
+    bronze_table = get_bronze_table(runtime_config)
+    quoted_table = quote_table_name(bronze_table)
+
+    if table_exists(spark, bronze_table):
+        validate_delta_table(spark, bronze_table)
+        validate_bronze_table_schema(spark, bronze_df, bronze_table)
+
+    logger.info(
+        "Starting Bronze streaming query | Table: %s | Trigger: %s | Checkpoint: %s",
+        bronze_table, trigger, checkpoint_path
+    )
+
+    writer = (
+        bronze_df.writeStream
+        .format("delta")
+        .outputMode("append")
+        .option("checkpointLocation", checkpoint_path)
+    )
+    if trigger_type == "processing_time":
+        writer = writer.trigger(processingTime=trigger["interval"])
+    else:
+        writer = writer.trigger(availableNow=True)
+    return writer.toTable(quoted_table)

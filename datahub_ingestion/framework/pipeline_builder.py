@@ -1,3 +1,18 @@
+"""
+DataHub Ingestion Framework
+Module: Pipeline Builder
+
+Current implementation:
+    1. Validate job configuration
+    2. Validate schedule configuration
+    3. Determine pipeline enablement
+    4. Generate job name
+    5. Resolve execution notebook path
+    6. Build Lakeflow job definition
+    7. Configure serverless job dependencies
+    8. Configure job schedule
+"""
+
 import logging
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -35,11 +50,14 @@ def validate_job_config(pipeline_config):
         "serverless"
     )
 
-    if compute != "serverless":
+    continuous = is_processing_time_pipeline(pipeline_config)
+    expected_compute = "classic" if continuous else "serverless"
+
+    if compute != expected_compute:
 
         raise ValueError(
             f"Unsupported job.compute: {compute}. "
-            "Only serverless compute is supported."
+            f"Expected {expected_compute} compute."
         )
 
     max_concurrent_runs = job_config.get(
@@ -77,12 +95,57 @@ def validate_job_config(pipeline_config):
 
     if (
         type(timeout_seconds) is not int
-        or timeout_seconds < 1
+        or (timeout_seconds != 0 if continuous else timeout_seconds < 1)
     ):
 
         raise ValueError(
             f"Invalid job.timeout_seconds: "
             f"{timeout_seconds}"
+        )
+
+    # --------------------------------------------------
+    # VALIDATE JOB DEPENDENCIES
+    # --------------------------------------------------
+
+    dependencies = job_config.get(
+        "dependencies",
+        []
+    )
+
+    if (
+        not isinstance(dependencies, list)
+        or any(
+            not isinstance(dependency, str)
+            or not dependency.strip()
+            for dependency in dependencies
+        )
+    ):
+
+        raise ValueError(
+            "job.dependencies must be a list "
+            "of non-empty strings"
+        )
+
+    if len(dependencies) != len(set(dependencies)):
+
+        raise ValueError(
+            "Duplicate job dependencies"
+        )
+
+    environment_version = job_config.get(
+        "environment_version",
+        "4"
+    )
+
+    if (
+        not isinstance(environment_version, str)
+        or not environment_version.isdigit()
+        or int(environment_version) < 1
+    ):
+
+        raise ValueError(
+            "job.environment_version must be "
+            "a positive numeric string"
         )
 
     # --------------------------------------------------
@@ -110,6 +173,9 @@ def validate_job_config(pipeline_config):
         raise ValueError(
             "schedule.enabled must be a boolean"
         )
+
+    if continuous and schedule_enabled:
+        raise ValueError("Streaming jobs cannot use a cron schedule")
 
     if schedule_enabled:
 
@@ -317,6 +383,51 @@ def build_job_definition(
     }
 
     # --------------------------------------------------
+    # BUILD SERVERLESS JOB ENVIRONMENT
+    # --------------------------------------------------
+
+    dependencies = job_config.get(
+        "dependencies",
+        []
+    )
+
+    if is_processing_time_pipeline(pipeline_config):
+        configure_streaming_job(job_definition, environment_config, job_config, pipeline_enabled)
+
+    elif dependencies or "environment_version" in job_config:
+
+        environment_key = "default"
+
+        job_definition["environments"] = [
+
+            {
+
+                "environment_key": environment_key,
+
+                "spec": {
+
+                    "environment_version": job_config.get(
+                        "environment_version",
+                        "4"
+                    ),
+
+                    "dependencies": dependencies
+                }
+            }
+        ]
+
+        job_definition["tasks"][0][
+            "environment_key"
+        ] = environment_key
+
+        logger.info(
+            "Serverless job environment configured | "
+            "Pipeline: %s | Dependencies: %s",
+            pipeline_name,
+            len(dependencies)
+        )
+
+    # --------------------------------------------------
     # BUILD JOB SCHEDULE
     # --------------------------------------------------
 
@@ -354,3 +465,36 @@ def build_job_definition(
     )
 
     return job_definition
+
+# ======================================================
+# CONFIGURE CONTINUOUS KAFKA STREAMING JOB
+# ======================================================
+
+def is_streaming_pipeline(pipeline_config):
+    source = pipeline_config.get("source", {})
+    return source.get("type") == "kafka" and source.get("execution_mode") == "streaming"
+
+
+def is_processing_time_pipeline(pipeline_config):
+    return is_streaming_pipeline(pipeline_config) and pipeline_config.get("streaming", {}).get("trigger", {}).get("type") == "processing_time"
+
+
+def configure_streaming_job(job_definition, environment_config, job_config, pipeline_enabled):
+    # Use a dedicated classic job cluster supplied by the environment.
+    from copy import deepcopy
+
+    cluster = environment_config["deployment"].get("streaming_new_cluster")
+    if not isinstance(cluster, dict) or not cluster:
+        raise ValueError("deployment.streaming_new_cluster must contain a valid classic job cluster configuration")
+
+    task = job_definition["tasks"][0]
+    task["new_cluster"] = deepcopy(cluster)
+    # Continuous jobs manage retries at the job level.
+    task.pop("max_retries", None)
+    dependencies = job_config.get("dependencies", [])
+    if dependencies:
+        task["libraries"] = [{"pypi": {"package": package}} for package in dependencies]
+
+    job_definition["continuous"] = {
+        "pause_status": "UNPAUSED" if pipeline_enabled else "PAUSED"
+    }

@@ -6,7 +6,7 @@ result = dbutils.notebook.run(
     timeout_seconds=3600,
     arguments={
         "environment_config": "environment.yaml",
-        "pipeline_config": "product.yaml"
+        "pipeline_config": "customer_ingestion.yaml"
     }
 )
 

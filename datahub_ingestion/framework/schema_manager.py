@@ -1579,3 +1579,58 @@ def apply_target_schema(
         runtime_config=runtime_config,
         schema_result=schema_result
     )
+
+# ======================================================
+# VALIDATE KAFKA STREAMING ENVELOPE SCHEMA
+# ======================================================
+
+def validate_streaming_schema(spark, df, runtime_config):
+    """Validate schema metadata only; never execute a streaming action."""
+
+    pipeline = runtime_config["pipeline"]
+    source = pipeline["source"]
+
+    if source.get("type") != "kafka" or source.get("execution_mode") != "streaming":
+        raise ValueError("Kafka streaming execution mode is required")
+
+    if not df.isStreaming:
+        raise ValueError("Expected a streaming DataFrame")
+
+    expected = {
+        "_kafka_key": T.StringType(),
+        "_kafka_value": T.StringType(),
+        "_kafka_topic": T.StringType(),
+        "_kafka_partition": T.IntegerType(),
+        "_kafka_offset": T.LongType(),
+        "_kafka_timestamp": T.TimestampType(),
+        "_kafka_timestamp_type": T.IntegerType()
+    }
+
+    if pipeline["bronze"].get("metadata", {}).get("enabled", False):
+        expected.update({
+            "_run_id": T.StringType(),
+            "_pipeline_name": T.StringType(),
+            "_source_file": T.StringType(),
+            "_ingestion_ts": T.TimestampType()
+        })
+
+    fields = df.schema.fields
+    actual = {field.name: field.dataType for field in fields}
+
+    if len(fields) != len(actual) or actual != expected:
+        raise ValueError("Kafka streaming envelope schema mismatch: "
+                         f"expected={expected}, actual={actual}")
+
+    target_table = get_target_table(runtime_config)
+
+    if table_exists(spark, target_table):
+        target_fields = spark.table(target_table).schema.fields
+        target = {field.name: field.dataType for field in target_fields}
+
+        if len(target_fields) != len(target) or target != actual:
+            raise ValueError("Kafka streaming Bronze target schema mismatch: "
+                             f"target={target}, source={actual}")
+
+    logger.info("Kafka streaming envelope schema validated: %s", target_table)
+
+    return df

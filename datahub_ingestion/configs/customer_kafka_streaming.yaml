@@ -1,0 +1,100 @@
+version: 1
+
+job:
+  enabled: true
+  max_concurrent_runs: 1
+
+  # Free Edition - AvailableNow
+  compute: serverless
+  max_retries: 0
+  timeout_seconds: 3600
+
+  # Enterprise - Continuous Streaming
+  # compute: classic
+  # max_retries: 3
+  # timeout_seconds: 0
+
+  dependencies:
+    - confluent-kafka
+
+pipeline:
+  name: customer_kafka_streaming
+  description: Customer Kafka streaming ingestion
+  enabled: true
+
+source:
+  type: kafka
+  connection: aiven_kafka
+  topic: customer_events
+  execution_mode: streaming
+  format: json
+
+  options:
+    startingOffsets: earliest
+    failOnDataLoss: true
+    maxOffsetsPerTrigger: 10000
+
+  connectivity_test:
+    enabled: false
+
+streaming:
+  enabled: true
+  trigger:
+    # Free Edition - AvailableNow
+    type: available_now
+    # Enterprise - Continuous Streaming
+    # type: processing_time
+    # interval: "10 seconds"
+  output_mode: append
+
+schema:
+  auto_detect: true
+  enforcement: true
+  evolution: false
+
+bronze:
+  enabled: true
+  table: customer_kafka_streaming_raw
+  write_mode: append
+
+  metadata:
+    enabled: true
+
+data_quality:
+  enabled: false
+  checks: []
+
+transformations:
+  enabled: false
+  rules: []
+
+silver:
+  enabled: false
+  table: customer_kafka_streaming
+  write_mode: scd1
+  primary_keys: []
+
+quarantine:
+  enabled: false
+  table: customer_kafka_streaming_rejected
+
+audit:
+  enabled: true
+
+checkpoint:
+  enabled: true
+  strategy: structured_streaming
+
+archive:
+  enabled: false
+
+schedule:
+  # Free Edition - Scheduled AvailableNow
+  enabled: false
+  cron: "0 0/10 * * * ?"
+  timezone: UTC
+
+  # Enterprise - Continuous Job
+  # enabled: false
+  # Cron scheduling is not required.
+  # Continuous execution is configured by pipeline_builder.py.

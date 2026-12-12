@@ -1,13 +1,11 @@
 environment: dev
-
 catalog: datahub
-
 schemas:
-  landing: landing  # for landing files 
+  landing: landing  # for landing files
   bronze: bronze    # raw data
   silver: silver    # clean data
   audit: audit      # operational and auditing tables
-  quarantine: quarantine  # rejected data 
+  quarantine: quarantine  # rejected data
 
 volumes:
   source_files: /Volumes/datahub/landing/source_files
@@ -21,7 +19,35 @@ audit:
   step_table: datahub.audit.pipeline_step_log
   file_table: datahub.audit.file_processing_log
   watermark_table: datahub.audit.watermark_control
+  kafka_offset_table: datahub.audit.kafka_offset_control
 
+# ======================================================
+# EXTERNAL SOURCE CONNECTIONS
+# ======================================================
+
+connections:
+  kafka:
+    aiven_kafka:
+      bootstrap_servers: "kafka-databricks-rahulsorot89-035f.k.aivencloud.com:27692"
+      security_protocol: SASL_SSL
+      sasl_mechanism: SCRAM-SHA-256
+      credentials:
+        secret_scope: datahub_secrets
+        username_key: kafka_username
+        password_key: kafka_password
+
+      ssl:
+        enabled: true
+        truststore_type: PEM
+        ca_certificate_path: /Volumes/datahub/landing/config_files/certificates/aiven_kafka_ca.pem
+
+      options:
+        request.timeout.ms: 15000
+        default.api.timeout.ms: 30000
+
+# ======================================================
+# PIPELINE DEPLOYMENT
+# ======================================================
 
 deployment:
   job_name_prefix: datahub
@@ -29,6 +55,7 @@ deployment:
   registry_table: datahub.audit.pipeline_registry
   registration_log_table: datahub.audit.pipeline_registration_log
   registered_config_directory: /Volumes/datahub/landing/config_files/registered
+
   controller:
     name: datahub_pipeline_registration_controller
     cron: "0 0/30 * * * ?"

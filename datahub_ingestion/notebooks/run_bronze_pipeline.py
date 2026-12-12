@@ -1,4 +1,5 @@
 # Databricks notebook source
+# Databricks notebook source
 import sys
 import json
 import uuid
@@ -105,7 +106,8 @@ from framework.file_manager import (
 )
 
 from framework.reader_factory import (
-    read_files
+    read_files,
+    read_kafka
 )
 
 from framework.schema_manager import (
@@ -128,7 +130,10 @@ from framework.audit_manager import (
 
 from framework.checkpoint_manager import (
     initialize_watermark_table,
-    register_pipeline_watermark
+    register_pipeline_watermark,
+    initialize_kafka_offset_table,
+    get_kafka_offsets,
+    update_kafka_offsets
 )
 
 from framework.config_version_manager import (
@@ -940,7 +945,11 @@ try:
         "Initialize Watermark Control"
     ) as step:
 
-        if pipeline_config["checkpoint"]["enabled"]:
+        if pipeline_config["source"].get("type", "file") == "kafka":
+
+            step["status"] = "SKIPPED"
+
+        elif pipeline_config["checkpoint"]["enabled"]:
 
             initialize_watermark_table(
                 spark=spark,
@@ -1117,7 +1126,227 @@ try:
     # CONTINUE ONLY IF PIPELINE IS ENABLED
     # ==================================================
 
-    if pipeline_execution_enabled:
+    source_config = pipeline_config["source"]
+    source_type = source_config.get("type", "file")
+    execution_mode = source_config.get("execution_mode", "batch")
+
+    # Kafka streaming uses Spark checkpoints, not the batch offset table.
+    if pipeline_execution_enabled and source_type == "kafka" and execution_mode == "streaming":
+        from framework.reader_factory import read_kafka_streaming
+        from framework.schema_manager import validate_streaming_schema
+        from framework.bronze_loader import load_bronze_stream
+        from framework.checkpoint_manager import resolve_streaming_checkpoint
+        from framework.audit_manager import initialize_streaming_audit_table, log_streaming_progress, log_streaming_window
+        from framework.kafka_connector import test_kafka_connection
+
+        with execute_step("Resolve Streaming Checkpoint"):
+            pipeline_result["streaming_checkpoint_path"] = resolve_streaming_checkpoint(runtime_config)
+
+        with execute_step("Initialize Streaming Audit"):
+            initialize_streaming_audit_table(spark, runtime_config)
+
+        with execute_step("Test Kafka Connectivity") as step:
+            if source_config.get("connectivity_test", {}).get("enabled", False):
+                test_kafka_connection(runtime_config, dbutils)
+            else:
+                step["status"] = "SKIPPED"
+
+        with execute_step("Read Kafka Stream"):
+            raw_df = read_kafka_streaming(spark, runtime_config, dbutils, run_id)
+
+        with execute_step("Validate Streaming Schema"):
+            bronze_df = validate_streaming_schema(spark, raw_df, runtime_config)
+
+        query = None
+        seen_batches = set()
+        pipeline_result["records_loaded"] = 0
+        trigger_type = pipeline_config["streaming"]["trigger"]["type"]
+        audit_enabled = pipeline_config["audit"]["enabled"]
+        idle_interval = 60
+        idle_start = None
+        idle_counter = None
+        stream_start = datetime.now(timezone.utc)
+
+        def capture_streaming_progress():
+            # Include lastProgress as well as the bounded recentProgress buffer.
+            events = list(query.recentProgress or [])
+            latest = query.lastProgress
+            if latest:
+                events.append(latest)
+            valid_events = [event for event in events
+                            if event and event.get("batchId") is not None
+                            and event.get("numInputRows") is not None]
+            if len(valid_events) != len(events):
+                logger.warning("Skipping incomplete Spark progress events")
+            for progress in sorted(valid_events, key=lambda item: int(item["batchId"])):
+                batch_id = int(progress["batchId"])
+                rows = int(progress["numInputRows"])
+                if batch_id in seen_batches or rows <= 0:
+                    continue
+                log_streaming_progress(spark, runtime_config, run_id, progress)
+                pipeline_result["records_loaded"] += rows
+                seen_batches.add(batch_id)
+            return latest
+
+        try:
+            with execute_step("Start Bronze Streaming Query"):
+                bronze_write_attempted = True
+                query = load_bronze_stream(spark, bronze_df, runtime_config)
+                pipeline_result["streaming_query_id"] = str(query.id)
+                pipeline_result["status"] = "RUNNING"
+
+            with execute_step("Monitor Streaming Query"):
+                while not query.awaitTermination(2):
+                    before = pipeline_result["records_loaded"]
+                    latest = capture_streaming_progress()
+                    if trigger_type == "processing_time" and audit_enabled:
+                        status = query.status
+                        # Only count observed idle time; never classify an active trigger as idle.
+                        idle = (query.isActive and status.get("isDataAvailable") is False
+                                and status.get("isTriggerActive") is False
+                                and "waiting for data" in status.get("message", "").lower()
+                                and before == pipeline_result["records_loaded"])
+                        now = datetime.now(timezone.utc)
+                        if not idle:
+                            idle_start = idle_counter = None
+                        elif idle_start is None:
+                            idle_start, idle_counter = now, time.monotonic()
+                        elif time.monotonic() - idle_counter >= idle_interval:
+                            offsets = None
+                            sources = (latest or {}).get("sources", [])
+                            if len(sources) == 1:
+                                offsets = sources[0].get("endOffset")
+                            log_streaming_window(
+                                spark, runtime_config, run_id, query.id,
+                                idle_start, now, 0, "NO_DATA",
+                                f"idle:{idle_start.isoformat()}",
+                                "Query observed waiting for data; no new records in monitoring window",
+                                offsets=offsets
+                            )
+                            idle_start, idle_counter = now, time.monotonic()
+                capture_streaming_progress()
+                if trigger_type == "processing_time":
+                    raise RuntimeError("Continuous streaming query terminated unexpectedly")
+                bronze_write_completed = True
+
+            with execute_step("Verify Kafka Streaming Bronze Records"):
+                # Reconcile against committed Bronze rows for this execution.
+                committed = (
+                    spark.table(bronze_table).filter(F.col("_run_id") == run_id).count()
+                    if spark.catalog.tableExists(bronze_table) else 0
+                )
+                pipeline_result["records_loaded"] = committed
+                if audit_enabled:
+                    audit_table = runtime_config["resources"]["streaming_progress_table"]
+                    audited = (spark.table(audit_table)
+                               .filter((F.col("run_id") == run_id) & (F.col("status") == "SUCCESS"))
+                               .agg(F.sum("records_processed").alias("total")).first()["total"] or 0)
+                    if committed == 0:
+                        log_streaming_window(
+                            spark, runtime_config, run_id, query.id,
+                            stream_start, datetime.now(timezone.utc), 0, "NO_DATA",
+                            "no_data", "AvailableNow completed without loading new Kafka records"
+                        )
+                    elif committed > audited:
+                        log_streaming_window(
+                            spark, runtime_config, run_id, query.id,
+                            stream_start, datetime.now(timezone.utc), committed - audited,
+                            "SUCCESS", "reconciled",
+                            "Committed Bronze records not represented in captured Spark progress"
+                        )
+                    elif audited > committed:
+                        logger.warning("Streaming audit count exceeds committed Bronze count: %s > %s", audited, committed)
+            pipeline_result["status"] = "SUCCESS" if committed else "NO_DATA"
+        finally:
+            if query is not None and query.isActive:
+                query.stop()
+
+    elif pipeline_execution_enabled and source_type == "kafka" and execution_mode == "batch":
+
+        from framework.kafka_connector import (
+            test_kafka_connection,
+            resolve_batch_offsets
+        )
+
+        with execute_step("Initialize Kafka Checkpoint"):
+            initialize_kafka_offset_table(spark, runtime_config)
+
+        with execute_step("Test Kafka Connectivity") as step:
+            if pipeline_config["source"].get("connectivity_test", {}).get("enabled", False):
+                test_kafka_connection(runtime_config, dbutils)
+            else:
+                step["status"] = "SKIPPED"
+
+        with execute_step("Resolve Kafka Batch Offsets"):
+            checkpoint_offsets = get_kafka_offsets(spark, runtime_config)
+            batch_offsets = resolve_batch_offsets(
+                runtime_config, dbutils, checkpoint_offsets
+            )
+            pipeline_result["kafka_batch_offsets"] = batch_offsets
+
+        with execute_step("Read Kafka Messages"):
+            raw_df = read_kafka(
+                spark=spark,
+                runtime_config=runtime_config,
+                dbutils=dbutils,
+                batch_offsets=batch_offsets,
+                run_id=run_id,
+                ingestion_ts=pipeline_start_time
+            )
+
+        if raw_df is None:
+            pipeline_result["status"] = "NO_DATA"
+            pipeline_result["records_loaded"] = 0
+        else:
+            with execute_step("Validate Kafka Schema"):
+                # Prevent positional remapping of Kafka envelope columns.
+                if spark.catalog.tableExists(bronze_table):
+                    actual = {f.name: f.dataType for f in raw_df.schema.fields}
+                    expected = {f.name: f.dataType for f in spark.table(bronze_table).schema.fields}
+                    if actual != expected:
+                        raise ValueError("Kafka Bronze envelope schema mismatch")
+                schema_validation = validate_raw_schema(
+                    spark=spark, df=raw_df, runtime_config=runtime_config
+                )
+                pipeline_result["schema_validation"] = schema_validation
+                if schema_validation["action"] == "SKIP":
+                    raise RuntimeError(schema_validation["message"])
+                bronze_df = prepare_bronze_dataframe(
+                    spark=spark, df=raw_df, runtime_config=runtime_config,
+                    schema_result=schema_validation
+                )
+                if bronze_df is None:
+                    raise RuntimeError("Missing Kafka Bronze DataFrame")
+                if {f.name: f.dataType for f in bronze_df.schema.fields} != {f.name: f.dataType for f in raw_df.schema.fields}:
+                    raise RuntimeError("Kafka envelope changed during schema preparation")
+
+            with execute_step("Load Kafka Bronze"):
+                bronze_write_attempted = True
+                bronze_result = load_bronze(
+                    spark=spark, df=bronze_df, runtime_config=runtime_config,
+                    schema_result=schema_validation
+                )
+                pipeline_result["bronze_result"] = bronze_result
+                if bronze_result["status"] != "SUCCESS":
+                    raise RuntimeError(f"Kafka Bronze write unsuccessful: {bronze_result}")
+                bronze_write_completed = True
+
+            with execute_step("Verify Kafka Bronze Records"):
+                pipeline_result["records_loaded"] = (
+                    spark.table(bronze_table)
+                    .filter(F.col("_run_id") == run_id)
+                    .count()
+                )
+
+            with execute_step("Update Kafka Offsets"):
+                update_kafka_offsets(
+                    spark=spark, runtime_config=runtime_config,
+                    run_id=run_id, ending_offsets=batch_offsets["ending_offsets"]
+                )
+
+            pipeline_result["status"] = "SUCCESS"
+
+    elif pipeline_execution_enabled:
 
         # ==============================================
         # PIPELINE STEP 07: DISCOVER SOURCE FILES
